@@ -93,7 +93,7 @@ cp "$ROOTFS_DIR/etc/rpi-issue" "$INFO_FILE"
 sed -e "s|UNRELEASED|${IMG_DATE}|" files/release_notes.txt > "$RELEASE_NOTES_FILE"
 
 if hash syft 2>/dev/null; then
-	syft scan dir:"${ROOTFS_DIR}" \
+	SYFT_GOLANG_SEARCH_REMOTE_LICENSES=true syft scan dir:"${ROOTFS_DIR}" \
 		--base-path="${ROOTFS_DIR}" \
 		--source-name="${IMG_NAME}${IMG_SUFFIX}" \
 		--source-version="${IMG_DATE}" \
