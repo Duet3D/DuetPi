@@ -97,7 +97,11 @@ if hash syft 2>/dev/null; then
 		--base-path="${ROOTFS_DIR}" \
 		--source-name="${IMG_NAME}${IMG_SUFFIX}" \
 		--source-version="${IMG_DATE}" \
-		-o spdx-json="${SBOM_FILE}"
+		-o cyclonedx-json="${SBOM_FILE}.syft"
+	python3 "${SCRIPT_DIR}/sbom.py" "${ROOTFS_DIR}" "${SBOM_FILE}.syft" "${SBOM_FILE}" \
+		--name "${IMG_NAME}${IMG_SUFFIX}" --version "${IMG_DATE}" --image "${IMG_FILENAME}${IMG_SUFFIX}.img" \
+		--manufacturer "${SBOM_MANUFACTURER_NAME}" --url "${SBOM_MANUFACTURER_URL}" --email "${SBOM_MANUFACTURER_EMAIL}"
+	rm "${SBOM_FILE}.syft"
 fi
 
 # Prefer fstrim (holes -> sparse bmap); fall back to zerofree if discard is unsupported.

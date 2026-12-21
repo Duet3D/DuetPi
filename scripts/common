@@ -112,6 +112,28 @@ update_issue() {
 }
 export -f update_issue
 
+# Declares files a stage installed without the package manager as a component of the image's SBOM.
+# A directory stands for all files below it, an SBOM URL makes it a component that SBOM describes
+sbom_component() {
+	local name="$1" version="$2" creator="$3" url="$4" licence="$5" source="$6" bom="$7"
+	shift 7
+	mkdir -p "${ROOTFS_DIR}/var/lib/sbom"
+	jq -n --arg name "$name" --arg version "$version" --arg creator "$creator" --arg url "$url" \
+		--arg licence "$licence" --arg source "$source" --arg bom "$bom" \
+		'{name: $name, version: $version, creator: {name: $creator, url: [$url]}, licence: $licence, source: $source, bom: $bom, files: $ARGS.positional}' \
+		--args "$@" > "${ROOTFS_DIR}/var/lib/sbom/${name}.json"
+}
+export -f sbom_component
+
+# Declares files a stage generated as the image's own in its SBOM
+sbom_image_files() {
+	local name="$1"
+	shift
+	mkdir -p "${ROOTFS_DIR}/var/lib/sbom"
+	jq -n '{files: $ARGS.positional}' --args "$@" > "${ROOTFS_DIR}/var/lib/sbom/${name}.json"
+}
+export -f sbom_image_files
+
 ensure_next_loopdev() {
 	local loopdev
 	# losetup appends " (lost)" when the next free number has no device node in this namespace

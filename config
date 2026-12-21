@@ -4,4 +4,6 @@ export TARGET_HOSTNAME="duet3"
 export ENABLE_SSH=1
 # DSF grants its binaries file capabilities from the package postinst, which needs cap_setfcap inside the chroot
 export SETFCAP=1
+export SBOM_MANUFACTURER_NAME="Duet3D Ltd"
+export SBOM_MANUFACTURER_URL="https://www.duet3d.com"
 export STAGE_LIST="stage0 stage1 stage2 stage-dsf stage3 stage-dsf-gui"
