@@ -11,6 +11,20 @@ RUN apt-get -y update && \
         ca-certificates fdisk gpg gpgv pigz arch-test jq \
     && rm -rf /var/lib/apt/lists/*
 
+# uname reports the host kernel, which runs the static syft binary even in the i386 container
+ARG SYFT_VERSION=1.58.0
+RUN case "$(uname -m)" in \
+        x86_64) arch=amd64 ;; \
+        aarch64) arch=arm64 ;; \
+        *) echo "No syft build for $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    tarball="syft_${SYFT_VERSION}_linux_${arch}.tar.gz" && \
+    cd /tmp && \
+    curl -fsSLO "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/${tarball}" && \
+    curl -fsSL "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_checksums.txt" | grep " ${tarball}\$" | sha256sum -c && \
+    tar -xzf "${tarball}" -C /usr/local/bin syft && \
+    rm "${tarball}"
+
 COPY . /pi-gen/
 
 VOLUME [ "/pi-gen/work", "/pi-gen/deploy"]
