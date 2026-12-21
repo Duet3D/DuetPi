@@ -7,7 +7,8 @@ packages with their licences and dependencies and the packages syft found built 
 executable file and each archive in the image becomes a file component with its SHA-512 hash. A file
 belongs to the component a build stage declared it for in /var/lib/sbom, to the Debian package dpkg
 installed it from or whose maintainer scripts generated it, or, if it is a copy of a file of the pi-gen
-tree, to the image itself. A file that nothing accounts for fails the build.
+tree, to the image itself. A file that nothing accounts for fails the build. The files of a component
+the SBOM refers to another SBOM for are left to that SBOM.
 
 Usage: scripts/sbom.py <root filesystem> <syft SBOM> <output> --name <image> --version <date>
        --image <image file> --manufacturer <name> --url <url> [--email <address>]"""
@@ -25,7 +26,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.request
 import uuid
+import xml.etree.ElementTree as ElementTree
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +65,9 @@ REGISTRIES = {
     'npm': 'https://www.npmjs.com/package/{name}',
     'cargo': 'https://crates.io/crates/{name}',
 }
+
+# NuGet packages that ship their licence as a file instead of an SPDX expression: the licence of that file
+NUGET_LICENCE_FILES = {'MQTTnet': 'MIT'}
 
 SCRIPT_SUFFIXES = ('.py', '.pyc', '.pm', '.pl', '.js', '.mjs', '.js.gz', '.mjs.gz', '.wasm', '.sh', '.ko', '.ko.xz', '.ko.gz', '.ko.zst')
 # Kernels and firmware for other processors are executable too, though nothing in their content says so
@@ -158,7 +164,9 @@ class Licences:
         name = name.strip()
         if gnu := re.fullmatch(r'(A?GPL|LGPL|GFDL)-?(\d+)(?:\.(\d+))?(\+)?', name, re.IGNORECASE):
             family, major, minor, later = gnu.groups()
-            return f'{family.upper()}-{major}.{minor or 0}-{"or-later" if later else "only"}'
+            found = f'{family.upper()}-{major}.{minor or 0}-{"or-later" if later else "only"}'
+            if found.lower() in self.ids:
+                return found
         if name.lower() == 'expat':
             return 'MIT'
         if found := self.ids.get(name.lower()):
@@ -175,6 +183,24 @@ class Licences:
                 licence = entry['license']  # type: ignore[index]
                 found.add(self.spdx(licence.get('id') or licence['name']))
         return all_of(found) if found else None
+
+
+def nuget_licence(name: str, version: str, licence_db: Licences, warnings: list[str]) -> str | None:
+    """The licence a NuGet package declares in its .nuspec, which syft cannot see in a .deps.json. A
+    .deps.json prefixes the runtime packs, which NuGet lists without the prefix."""
+    package = name.removeprefix('runtimepack.').lower()
+    url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version.lower()}/{package}.nuspec'
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            spec = ElementTree.fromstring(response.read())
+    except (OSError, ElementTree.ParseError) as e:
+        warnings.append(f'cannot read the licence of {name} {version} from {url}: {e}')
+        return None
+    licence = next((e for e in spec.iter() if e.tag.endswith('}license')), None)
+    if licence is not None and licence.get('type') == 'expression' and licence.text:
+        expression = licence.text.strip()
+        return licence_db.spdx(expression) if re.fullmatch(r'[\w.+-]+', expression) else expression
+    return NUGET_LICENCE_FILES.get(name)
 
 
 def licenses(expression: str | None) -> list[dict[str, object]]:
@@ -630,12 +656,15 @@ def generate(args: argparse.Namespace, warnings: list[str]) -> dict[str, object]
     # Components the build stages declared
     declared: dict[str, Owner] = {}
     fragment_refs: set[str] = set()
+    referenced: set[str] = set()
     for path in sorted((root / FRAGMENTS).glob('*.json')):
         fragment = Fragment(path, json.loads(path.read_text()))
         if fragment.data.get('name'):
             component = fragment_component(fragment, root)
-            ref = sbom.add(component)
+            ref = sbom.add(component, unknown=bool(fragment.data.get('bom')))
             fragment_refs.add(ref)
+            if fragment.data.get('bom'):
+                referenced.add(ref)
             owner = Owner(ref, component['manufacturer'], str(component['version']),  # type: ignore[arg-type]
                           str(fragment.data['licence']) if fragment.data.get('licence') else None)
         else:
@@ -695,12 +724,17 @@ def generate(args: argparse.Namespace, warnings: list[str]) -> dict[str, object]
                         'declared and no file of the pi-gen tree:\n  ' + '\n  '.join(unaccounted[:50])
                         + (f'\n  and {len(unaccounted) - 50} more' if len(unaccounted) > 50 else ''))
 
+    # TR-03183-2 leaves the files of a referenced component to the SBOM it refers to
     image_files: set[str] = set()
     file_refs: dict[str, str] = {}
+    referenced_files: set[str] = set()
     for file in files:
+        assert file.owner is not None
+        if file.owner.ref in referenced:
+            referenced_files.add(file.path)
+            continue
         ref = sbom.add(file_component(file, args.image, git), unknown=True)
         file_refs[file.path] = ref
-        assert file.owner is not None
         if file.owner.ref == image_owner.ref:
             image_files.add(ref)
         else:
@@ -715,9 +749,17 @@ def generate(args: argparse.Namespace, warnings: list[str]) -> dict[str, object]
         locations = syft_locations(c)
         if purl.startswith(('pkg:pypi/', 'pkg:maven/')) and all(p in owned or usrmerge_alias(p) in owned for p in locations):
             continue
+        if locations and all(p in referenced_files for p in locations):
+            continue
+        # The main module or project of a program is the program file itself
         if purl.startswith('pkg:golang/') and c.get('version') == '(devel)':
             continue
-        component = embedded_component(c, licence_db.of(c))
+        if purl.startswith('pkg:nuget/') and any(p.endswith(f'/{c["name"]}.deps.json') for p in locations):
+            continue
+        licence = licence_db.of(c)
+        if licence is None and purl.startswith('pkg:nuget/'):
+            licence = nuget_licence(str(c['name']), str(c['version']), licence_db, warnings)
+        component = embedded_component(c, licence)
         if component is None:
             continue
         ref = sbom.add(component, unknown=True)
@@ -754,8 +796,8 @@ def generate(args: argparse.Namespace, warnings: list[str]) -> dict[str, object]
         'components': [sbom.components[ref] for ref in sorted(sbom.components)],
         'dependencies': [{'ref': ref, 'dependsOn': sorted(sbom.dependencies[ref])} for ref in refs],
         # Every executable file and archive belongs to a component, so the image, its packages and the
-        # components of the stages are complete. What files have built into them is not analysed
-        # beyond what syft finds.
+        # components of the stages are complete, except referenced ones, whose own SBOMs enumerate them.
+        # What files have built into them is not analysed beyond what syft finds.
         'compositions': [{'aggregate': 'complete', 'dependencies': [r for r in refs if r not in sbom.unknown]},
                          {'aggregate': 'unknown', 'dependencies': sorted(sbom.unknown)}],
     }
